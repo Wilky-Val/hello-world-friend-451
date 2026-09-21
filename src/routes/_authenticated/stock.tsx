@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, Plus, Trash2 } from "lucide-react";
+import { PackagePlus, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -47,6 +47,15 @@ type Draft = {
   sale_price: string;
 };
 
+type RestockDraft = {
+  productId: string;
+  productName: string;
+  quantity: string;
+  unitCost: string;
+  suggestedPrice: number | null;
+  newSalePrice: string;
+};
+
 const EMPTY: Draft = { name: "", sku: "", stock_qty: "0", cost_price: "0", sale_price: "0" };
 
 function StockPage() {
@@ -54,6 +63,7 @@ function StockPage() {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [search, setSearch] = useState("");
+  const [restock, setRestock] = useState<RestockDraft | null>(null);
 
   const { data: products = [], isLoading } = useQuery({
     queryKey: ["products"],
@@ -72,19 +82,46 @@ function StockPage() {
       const { data: userData } = await supabase.auth.getUser();
       const uid = userData.user?.id;
       if (!uid) throw new Error("Session expirée");
-      const payload = {
-        name: d.name.trim(),
-        sku: d.sku.trim() || null,
-        stock_qty: Number(d.stock_qty) || 0,
-        cost_price: Number(d.cost_price) || 0,
-        sale_price: Number(d.sale_price) || 0,
-      };
+
       if (d.id) {
-        const { error } = await supabase.from("products").update(payload).eq("id", d.id);
+        // Modification : le stock et le prix d'achat ne se touchent plus ici (voir Réapprovisionner)
+        const { error } = await supabase
+          .from("products")
+          .update({
+            name: d.name.trim(),
+            sku: d.sku.trim() || null,
+            sale_price: Number(d.sale_price) || 0,
+          })
+          .eq("id", d.id);
         if (error) throw error;
       } else {
-        const { error } = await supabase.from("products").insert({ ...payload, user_id: uid });
+        const initialQty = Number(d.stock_qty) || 0;
+        const initialCost = Number(d.cost_price) || 0;
+
+        const { data: created, error } = await supabase
+          .from("products")
+          .insert({
+            name: d.name.trim(),
+            sku: d.sku.trim() || null,
+            stock_qty: 0,
+            cost_price: initialCost,
+            sale_price: Number(d.sale_price) || 0,
+            user_id: uid,
+          })
+          .select("id")
+          .single();
         if (error) throw error;
+
+        // Le stock initial passe par le même mécanisme de lot que le réapprovisionnement
+        if (initialQty > 0) {
+          const { error: lotError } = await supabase.rpc("add_stock_lot", {
+            p_product_id: created.id,
+            p_quantity: initialQty,
+            p_unit_cost: initialCost,
+            p_note: "Stock initial",
+          });
+          if (lotError) throw lotError;
+        }
       }
     },
     onSuccess: () => {
@@ -104,6 +141,52 @@ function StockPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["products"] });
       toast.success("Produit supprimé");
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
+  });
+
+  const submitRestock = useMutation({
+    mutationFn: async (r: RestockDraft) => {
+      const qty = Number(r.quantity);
+      const cost = Number(r.unitCost);
+      if (!Number.isFinite(qty) || qty <= 0) throw new Error("Quantité invalide");
+      if (!Number.isFinite(cost) || cost < 0) throw new Error("Prix d'achat invalide");
+
+      const { data, error } = await supabase.rpc("add_stock_lot", {
+        p_product_id: r.productId,
+        p_quantity: qty,
+        p_unit_cost: cost,
+      });
+      if (error) throw error;
+
+      const suggested = data?.[0]?.suggested_sale_price ?? null;
+      return suggested !== null ? Number(suggested) : null;
+    },
+    onSuccess: (suggested) => {
+      qc.invalidateQueries({ queryKey: ["products"] });
+      setRestock((prev) =>
+        prev ? { ...prev, suggestedPrice: suggested, newSalePrice: String(suggested ?? "") } : prev,
+      );
+      toast.success("Stock réapprovisionné");
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
+  });
+
+  const confirmNewPrice = useMutation({
+    mutationFn: async () => {
+      if (!restock) return;
+      const price = Number(restock.newSalePrice);
+      if (!Number.isFinite(price) || price < 0) throw new Error("Prix de vente invalide");
+      const { error } = await supabase
+        .from("products")
+        .update({ sale_price: price })
+        .eq("id", restock.productId);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["products"] });
+      setRestock(null);
+      toast.success("Prix de vente mis à jour");
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
   });
@@ -187,6 +270,23 @@ function StockPage() {
                       <Button
                         variant="ghost"
                         size="icon"
+                        title="Réapprovisionner"
+                        onClick={() =>
+                          setRestock({
+                            productId: p.id,
+                            productName: p.name,
+                            quantity: "",
+                            unitCost: String(p.cost_price),
+                            suggestedPrice: null,
+                            newSalePrice: "",
+                          })
+                        }
+                      >
+                        <PackagePlus className="size-4 text-primary" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
                         onClick={() => {
                           setDraft({
                             id: p.id,
@@ -213,6 +313,7 @@ function StockPage() {
         </CardContent>
       </Card>
 
+      {/* Nouveau produit / Modifier */}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
           <DialogHeader>
@@ -237,20 +338,26 @@ function StockPage() {
             </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-2">
-                <Label htmlFor="qty">Quantité</Label>
+                <Label htmlFor="qty">
+                  Quantité {draft.id ? <span className="text-xs text-muted-foreground">(lecture seule)</span> : null}
+                </Label>
                 <Input
                   id="qty"
                   type="number"
                   value={draft.stock_qty}
+                  disabled={Boolean(draft.id)}
                   onChange={(e) => setDraft({ ...draft, stock_qty: e.target.value })}
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="cost">Prix achat</Label>
+                <Label htmlFor="cost">
+                  Prix achat {draft.id ? <span className="text-xs text-muted-foreground">(lecture seule)</span> : null}
+                </Label>
                 <Input
                   id="cost"
                   type="number"
                   value={draft.cost_price}
+                  disabled={Boolean(draft.id)}
                   onChange={(e) => setDraft({ ...draft, cost_price: e.target.value })}
                 />
               </div>
@@ -264,6 +371,12 @@ function StockPage() {
                 />
               </div>
             </div>
+            {draft.id ? (
+              <p className="text-xs text-muted-foreground">
+                Pour changer la quantité ou le prix d'achat, utilisez le bouton « Réapprovisionner »
+                (icône 📦) sur la ligne du produit.
+              </p>
+            ) : null}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>
@@ -276,6 +389,81 @@ function StockPage() {
               Enregistrer
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Réapprovisionnement */}
+      <Dialog open={restock !== null} onOpenChange={(o) => !o && setRestock(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Réapprovisionner — {restock?.productName}</DialogTitle>
+          </DialogHeader>
+          {restock ? (
+            restock.suggestedPrice === null ? (
+              <>
+                <div className="grid gap-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="restock-qty">Quantité ajoutée</Label>
+                    <Input
+                      id="restock-qty"
+                      type="number"
+                      min="1"
+                      value={restock.quantity}
+                      onChange={(e) => setRestock({ ...restock, quantity: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="restock-cost">Nouveau prix d'achat (par unité)</Label>
+                    <Input
+                      id="restock-cost"
+                      type="number"
+                      step="0.01"
+                      value={restock.unitCost}
+                      onChange={(e) => setRestock({ ...restock, unitCost: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setRestock(null)}>
+                    Annuler
+                  </Button>
+                  <Button
+                    disabled={!restock.quantity || submitRestock.isPending}
+                    onClick={() => submitRestock.mutate(restock)}
+                  >
+                    Valider le réapprovisionnement
+                  </Button>
+                </DialogFooter>
+              </>
+            ) : (
+              <>
+                <div className="space-y-3 text-sm">
+                  <p className="text-muted-foreground">
+                    Stock ajouté. Avec le nouveau prix d'achat, voici le prix de vente suggéré pour
+                    garder la même marge — ajuste-le si tu veux :
+                  </p>
+                  <div className="space-y-2">
+                    <Label htmlFor="new-price">Nouveau prix de vente</Label>
+                    <Input
+                      id="new-price"
+                      type="number"
+                      step="0.01"
+                      value={restock.newSalePrice}
+                      onChange={(e) => setRestock({ ...restock, newSalePrice: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setRestock(null)}>
+                    Garder le prix actuel
+                  </Button>
+                  <Button disabled={confirmNewPrice.isPending} onClick={() => confirmNewPrice.mutate()}>
+                    Appliquer le nouveau prix
+                  </Button>
+                </DialogFooter>
+              </>
+            )
+          ) : null}
         </DialogContent>
       </Dialog>
     </AppShell>
