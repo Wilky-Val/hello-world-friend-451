@@ -21,7 +21,6 @@ import { useBusiness } from "@/lib/business";
 import { fetchCashierName, useOpenSession, useSessionSales } from "@/lib/cash-session";
 
 import {
-  cartCost,
   cartTotal,
   formatDate,
   formatMoney,
@@ -138,7 +137,6 @@ function CashierPage() {
   });
 
   const total = cartTotal(lines);
-  const cost = cartCost(lines);
   const paidNum = Number(paid) || 0;
   const change = paidNum - total;
 
@@ -178,61 +176,34 @@ function CashierPage() {
 
   const checkout = useMutation({
     mutationFn: async () => {
-      const { data: userData } = await supabase.auth.getUser();
-      const uid = userData.user?.id;
-      if (!uid) throw new Error("Session expirée");
       if (lines.length === 0) throw new Error("Le panier est vide");
       if (!session) throw new Error("Ouvrez la caisse avant d'encaisser");
-      const vide = lines.find((l) => Number(l.product.stock_qty) < 1);
-      if (vide) throw new Error(`Stock VIDE : ${vide.product.name}`);
 
-      const cashierName = await fetchCashierName();
+      const items = lines.map((l) => ({
+        product_id: l.product.id,
+        quantity: l.qty,
+        unit_price: Number(l.product.sale_price),
+      }));
 
-      const { data: sale, error: saleError } = await supabase
-        .from("sales")
-        .insert({
-          user_id: uid,
-          total,
-          cost_total: cost,
-          paid: paidNum,
-          change_due: change > 0 ? change : 0,
-          customer: customer.trim() || null,
-          session_id: session.id,
-          cashier_name: cashierName || null,
-        })
-        .select("*")
-        .single();
-      if (saleError) throw saleError;
+      const { data, error } = await supabase.rpc("record_sale_fifo", {
+        p_items: items,
+        p_paid: paidNum,
+        p_customer: customer.trim() || null,
+        p_session_id: session.id,
+      });
+      if (error) throw error;
 
-      const { error: itemsError } = await supabase.from("sale_items").insert(
-        lines.map((l) => ({
-          sale_id: sale.id,
-          user_id: uid,
-          product_id: l.product.id,
-          product_name: l.product.name,
-          qty: l.qty,
-          unit_price: Number(l.product.sale_price),
-          unit_cost: Number(l.product.cost_price),
-        })),
-      );
-      if (itemsError) throw itemsError;
-
-      for (const l of lines) {
-        const { error } = await supabase
-          .from("products")
-          .update({ stock_qty: Number(l.product.stock_qty) - l.qty })
-          .eq("id", l.product.id);
-        if (error) throw error;
-      }
+      const result = data?.[0];
+      if (!result) throw new Error("Erreur lors de l'enregistrement de la vente");
 
       return {
-        ticket_no: sale.ticket_no,
-        created_at: sale.created_at,
+        ticket_no: result.ticket_no,
+        created_at: result.created_at,
         customer: customer.trim(),
         total,
         paid: paidNum,
         change_due: change > 0 ? change : 0,
-        cashier: sale.cashier_name || cashierName,
+        cashier: result.cashier_name || "",
         lines: lines.map((l) => ({
           name: l.product.name,
           qty: l.qty,
