@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
-const roleSchema = z.enum(["admin", "caisse", "comptabilite"]);
+const roleSchema = z.enum(["admin", "caisse", "comptabilite", "stockeeper"]);
 
 async function assertAdmin(supabase: any, userId: string) {
   const { data, error } = await supabase
@@ -19,7 +19,7 @@ async function assertAdmin(supabase: any, userId: string) {
 export type TeamMember = {
   id: string;
   user_id: string;
-  role: "admin" | "caisse" | "comptabilite";
+  role: "admin" | "caisse" | "comptabilite" | "stockeeper";
   display_name: string | null;
   email: string | null;
   created_at: string;
@@ -105,5 +105,34 @@ export const deleteTeamMember = createServerFn({ method: "POST" })
     await supabaseAdmin.from("org_members").delete().eq("user_id", data.userId);
     const { error: delError } = await supabaseAdmin.auth.admin.deleteUser(data.userId);
     if (delError) throw new Error(delError.message);
+    return { ok: true };
+  });
+
+export const updateTeamMemberRole = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) =>
+    z.object({ userId: z.string().uuid(), role: roleSchema }).parse(data),
+  )
+  .handler(async ({ context, data }) => {
+    const ownerId = await assertAdmin(context.supabase, context.userId);
+    if (data.userId === context.userId) {
+      throw new Error("Impossible de changer votre propre rôle");
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: member, error } = await supabaseAdmin
+      .from("org_members")
+      .select("user_id, owner_id")
+      .eq("user_id", data.userId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!member || member.owner_id !== ownerId) throw new Error("Membre introuvable");
+
+    const { error: updateError } = await supabaseAdmin
+      .from("org_members")
+      .update({ role: data.role })
+      .eq("user_id", data.userId);
+    if (updateError) throw new Error(updateError.message);
+
     return { ok: true };
   });

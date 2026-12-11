@@ -2,18 +2,20 @@ import { useQuery } from "@tanstack/react-query";
 
 import { supabase } from "@/integrations/supabase/client";
 
-export type AppRole = "admin" | "caisse" | "comptabilite";
+export type AppRole = "admin" | "caisse" | "comptabilite" | "stockeeper";
 
 export const ROLE_LABELS: Record<AppRole, string> = {
   admin: "Administrateur",
   caisse: "Caisse (vente POS)",
   comptabilite: "Comptabilité",
+  stockeeper: "Stock",
 };
 
 export const ROLE_HOME: Record<AppRole, string> = {
   admin: "/caisse",
   caisse: "/caisse",
   comptabilite: "/comptabilite",
+  stockeeper: "/stock",
 };
 
 export type Membership = {
@@ -82,5 +84,6 @@ export function canAccess(role: AppRole | undefined, path: string): boolean {
   if (role === "admin") return true;
   if (role === "caisse") return path === "/caisse" || path === "/rapport";
   if (role === "comptabilite") return path === "/comptabilite" || path === "/rapport";
+  if (role === "stockeeper") return path === "/stock" || path === "/rapport";
   return false;
 }

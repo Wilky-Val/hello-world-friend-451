@@ -17,15 +17,18 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
-import { useBusiness } from "@/lib/business";
+import { Ticket, type ReceiptData } from "@/components/Ticket";
 import { fetchCashierName, useOpenSession, useSessionSales } from "@/lib/cash-session";
 
 import {
+  CURRENCY,
   cartTotal,
+  errorMessage,
   formatDate,
   formatMoney,
   type CartLine,
   type Product,
+  type SaleAccountOption,
 } from "@/lib/pos";
 
 export const Route = createFileRoute("/_authenticated/caisse")({
@@ -49,32 +52,55 @@ export const Route = createFileRoute("/_authenticated/caisse")({
   component: CashierPage,
 });
 
-type Receipt = {
-  ticket_no: number;
-  created_at: string;
-  customer: string;
-  total: number;
-  paid: number;
-  change_due: number;
-  cashier: string;
-  lines: { name: string; qty: number; unit_price: number }[];
-};
+type DiscountType = "percent" | "amount";
+
+function roundMoney(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function plainNumber(n: number): string {
+  return String(Number(n.toFixed(2)));
+}
 
 function CashierPage() {
   const qc = useQueryClient();
-  const { data: business } = useBusiness();
   const [search, setSearch] = useState("");
 
   const [lines, setLines] = useState<CartLine[]>([]);
-  const [paid, setPaid] = useState("");
+  // Montant reçu sur chaque compte de paiement (clé = id du compte)
+  const [payments, setPayments] = useState<Record<string, string>>({});
   const [customer, setCustomer] = useState("");
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [discountType, setDiscountType] = useState<DiscountType>("percent");
+  const [discountInput, setDiscountInput] = useState("");
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   const [openingAmount, setOpeningAmount] = useState("");
   const [countedAmount, setCountedAmount] = useState("");
   const [closeOpen, setCloseOpen] = useState(false);
 
   const { data: session, isLoading: sessionLoading } = useOpenSession();
   const { data: sessionSales } = useSessionSales(session?.id);
+
+  // Remise maximale autorisée pour l'utilisateur connecté (en %).
+  const { data: discountLimit = 0 } = useQuery({
+    queryKey: ["discount-limit"],
+    queryFn: async () => {
+      const { data, error } = await supabase.rpc("discount_limit_percent");
+      if (error) throw error;
+      return Number(data ?? 0);
+    },
+    staleTime: 30_000,
+  });
+
+  // Comptes de paiement actifs (noms seulement : la caissière ne voit pas les soldes)
+  const { data: accounts = [] } = useQuery({
+    queryKey: ["sale-accounts"],
+    queryFn: async () => {
+      const { data, error } = await supabase.rpc("list_payment_accounts_for_sale");
+      if (error) throw error;
+      return (data ?? []) as SaleAccountOption[];
+    },
+    staleTime: 30_000,
+  });
 
   const openSession = useMutation({
     mutationFn: async () => {
@@ -94,7 +120,7 @@ function CashierPage() {
       qc.invalidateQueries({ queryKey: ["cash-session"] });
       toast.success("Caisse ouverte");
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
+    onError: (e) => toast.error(errorMessage(e)),
   });
 
   const closeSession = useMutation({
@@ -102,7 +128,7 @@ function CashierPage() {
       if (!session) throw new Error("Aucune caisse ouverte");
       const counted = countedAmount === "" ? null : Number(countedAmount);
       if (counted !== null && !Number.isFinite(counted)) throw new Error("Montant invalide");
-      const expected = Number(session.opening_amount) + (sessionSales?.total ?? 0);
+      const expected = Number(session.opening_amount) + (sessionSales?.cash ?? 0);
       const { error } = await supabase
         .from("cash_sessions")
         .update({
@@ -117,10 +143,12 @@ function CashierPage() {
       setCountedAmount("");
       setCloseOpen(false);
       setLines([]);
+      setDiscountInput("");
+      setPayments({});
       qc.invalidateQueries({ queryKey: ["cash-session"] });
       toast.success("Caisse fermée");
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
+    onError: (e) => toast.error(errorMessage(e)),
   });
 
 
@@ -136,9 +164,58 @@ function CashierPage() {
     },
   });
 
-  const total = cartTotal(lines);
-  const paidNum = Number(paid) || 0;
-  const change = paidNum - total;
+  // --- Calcul du panier, de la remise et du total à payer ---
+  const subtotal = cartTotal(lines);
+  const discountValue = Number(discountInput) || 0;
+  const discountAmount =
+    discountValue > 0
+      ? roundMoney(discountType === "percent" ? (subtotal * discountValue) / 100 : discountValue)
+      : 0;
+  const discountPercentEffective = subtotal > 0 ? (discountAmount / subtotal) * 100 : 0;
+
+  let discountError: string | null = null;
+  if (discountAmount > 0) {
+    if (discountType === "percent" && discountValue > 100) {
+      discountError = "Le pourcentage ne peut pas dépasser 100";
+    } else if (discountAmount > subtotal) {
+      discountError = "La remise dépasse le total de la vente";
+    } else if (discountPercentEffective > discountLimit + 0.001) {
+      discountError = `Remise trop élevée : maximum autorisé ${plainNumber(discountLimit)} %`;
+    }
+  }
+
+  const total = Math.max(roundMoney(subtotal - discountAmount), 0);
+
+  // --- Paiement réparti entre les comptes ---
+  const received = accounts.map((a) => ({
+    ...a,
+    amount: roundMoney(Math.max(Number(payments[a.account_id]) || 0, 0)),
+  }));
+  const receivedTotal = roundMoney(received.reduce((s, a) => s + a.amount, 0));
+  const cashReceived = roundMoney(
+    received.filter((a) => a.is_cash).reduce((s, a) => s + a.amount, 0),
+  );
+  const remaining = roundMoney(total - receivedTotal);
+  const change = receivedTotal > total ? roundMoney(receivedTotal - total) : 0;
+  const changeError =
+    change > cashReceived + 0.001
+      ? "La monnaie ne peut être rendue qu'avec la part reçue en espèces"
+      : null;
+  const paymentCovers = receivedTotal >= total - 0.001;
+  const canCheckout =
+    lines.length > 0 &&
+    accounts.length > 0 &&
+    paymentCovers &&
+    !changeError &&
+    !discountError;
+
+  /** Met sur ce compte ce qu'il reste à payer (en tenant compte des autres comptes) */
+  function fillRemaining(accountId: string) {
+    const current = Number(payments[accountId]) || 0;
+    const others = receivedTotal - current;
+    const value = Math.max(roundMoney(total - others), 0);
+    setPayments((prev) => ({ ...prev, [accountId]: value > 0 ? String(value) : "" }));
+  }
 
   function addLine(p: Product) {
     const stock = Number(p.stock_qty);
@@ -178,6 +255,9 @@ function CashierPage() {
     mutationFn: async () => {
       if (lines.length === 0) throw new Error("Le panier est vide");
       if (!session) throw new Error("Ouvrez la caisse avant d'encaisser");
+      if (discountError) throw new Error(discountError);
+      if (!paymentCovers) throw new Error("Le paiement ne couvre pas le total de la vente");
+      if (changeError) throw new Error(changeError);
 
       const items = lines.map((l) => ({
         product_id: l.product.id,
@@ -185,43 +265,59 @@ function CashierPage() {
         unit_price: Number(l.product.sale_price),
       }));
 
+      const paymentRows = received.filter((a) => a.amount > 0);
+      const hasDiscount = discountAmount > 0;
+
       const { data, error } = await supabase.rpc("record_sale_fifo", {
         p_items: items,
-        p_paid: paidNum,
+        p_payments: paymentRows.map((a) => ({ account_id: a.account_id, amount: a.amount })),
         p_customer: customer.trim() || null,
         p_session_id: session.id,
+        p_discount_type: hasDiscount ? discountType : null,
+        p_discount_value: hasDiscount ? discountValue : 0,
       });
       if (error) throw error;
 
       const result = data?.[0];
       if (!result) throw new Error("Erreur lors de l'enregistrement de la vente");
 
+      // On affiche sur le ticket les montants calculés par le serveur
+      const finalTotal = Number(result.sale_total ?? total);
+      const finalDiscount = Number(result.sale_discount ?? discountAmount);
+
       return {
         ticket_no: result.ticket_no,
         created_at: result.created_at,
         customer: customer.trim(),
-        total,
-        paid: paidNum,
-        change_due: change > 0 ? change : 0,
+        subtotal: roundMoney(finalTotal + finalDiscount),
+        discount: finalDiscount,
+        discount_label:
+          finalDiscount > 0 && discountType === "percent"
+            ? `Remise (${plainNumber(discountValue)}%)`
+            : "Remise",
+        total: finalTotal,
+        payments: paymentRows.map((a) => ({ name: a.account_name, amount: a.amount })),
+        change_due: Math.max(roundMoney(receivedTotal - finalTotal), 0),
         cashier: result.cashier_name || "",
         lines: lines.map((l) => ({
           name: l.product.name,
           qty: l.qty,
           unit_price: Number(l.product.sale_price),
         })),
-      } satisfies Receipt;
+      } satisfies ReceiptData;
     },
     onSuccess: (r) => {
       setReceipt(r);
       setLines([]);
-      setPaid("");
+      setPayments({});
       setCustomer("");
+      setDiscountInput("");
       qc.invalidateQueries({ queryKey: ["products"] });
       qc.invalidateQueries({ queryKey: ["sales"] });
       qc.invalidateQueries({ queryKey: ["cash-session"] });
       toast.success(`Vente #${r.ticket_no} enregistrée`);
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Erreur"),
+    onError: (e) => toast.error(errorMessage(e)),
   });
 
   const filtered = products.filter((p) =>
@@ -237,7 +333,7 @@ function CashierPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="opening">Montant d'ouverture</Label>
+              <Label htmlFor="opening">Montant d'ouverture (espèces)</Label>
               <Input
                 id="opening"
                 type="number"
@@ -260,7 +356,10 @@ function CashierPage() {
     );
   }
 
-  const expectedCash = Number(session?.opening_amount ?? 0) + (sessionSales?.total ?? 0);
+  // Seules les espèces sont physiquement dans le tiroir-caisse
+  const cashSales = sessionSales?.cash ?? 0;
+  const otherSales = Math.max((sessionSales?.total ?? 0) - cashSales, 0);
+  const expectedCash = Number(session?.opening_amount ?? 0) + cashSales;
 
   return (
     <AppShell title="Caisse" subtitle="Sélectionnez les produits, encaissez et imprimez la fiche" allow={["admin", "caisse"]}>
@@ -278,7 +377,7 @@ function CashierPage() {
               <p className="font-medium text-foreground">{formatMoney(sessionSales?.total ?? 0)}</p>
             </div>
             <div>
-              <p className="text-muted-foreground">Attendu en caisse</p>
+              <p className="text-muted-foreground">Espèces attendues en caisse</p>
               <p className="font-semibold text-primary">{formatMoney(expectedCash)}</p>
             </div>
             <div className="ml-auto text-xs text-muted-foreground">
@@ -383,10 +482,82 @@ function CashierPage() {
             )}
 
             <div className="space-y-2 border-t border-border pt-4">
+              {discountAmount > 0 && !discountError ? (
+                <>
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Sous-total</span>
+                    <span className="text-foreground">{formatMoney(subtotal)}</span>
+                  </div>
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">
+                      Remise
+                      {discountType === "percent" ? ` (${plainNumber(discountValue)}%)` : ""}
+                    </span>
+                    <span className="text-destructive">-{formatMoney(discountAmount)}</span>
+                  </div>
+                </>
+              ) : null}
               <div className="flex justify-between text-sm">
                 <span className="text-muted-foreground">Total</span>
-                <span className="text-lg font-semibold text-foreground">{formatMoney(total)}</span>
+                <span className="text-lg font-semibold text-foreground">
+                  {formatMoney(discountError ? subtotal : total)}
+                </span>
               </div>
+
+              {discountLimit > 0 ? (
+                <div className="space-y-2">
+                  <Label htmlFor="discount">
+                    Remise{" "}
+                    <span className="text-xs font-normal text-muted-foreground">
+                      (maximum {plainNumber(discountLimit)} %)
+                    </span>
+                  </Label>
+                  <div className="flex gap-2">
+                    <div className="flex shrink-0 overflow-hidden rounded-md border border-input">
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType("percent")}
+                        className={`px-3 text-sm ${
+                          discountType === "percent"
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-background text-foreground"
+                        }`}
+                      >
+                        %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType("amount")}
+                        className={`px-3 text-sm ${
+                          discountType === "amount"
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-background text-foreground"
+                        }`}
+                      >
+                        {CURRENCY}
+                      </button>
+                    </div>
+                    <Input
+                      id="discount"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder={discountType === "percent" ? "Ex: 5" : "Ex: 50"}
+                      value={discountInput}
+                      onChange={(e) => setDiscountInput(e.target.value)}
+                    />
+                  </div>
+                  {discountError ? (
+                    <p className="text-xs text-destructive">{discountError}</p>
+                  ) : null}
+                </div>
+              ) : lines.length > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  Remises non autorisées. L'administrateur peut les activer dans « Comptes &
+                  accès ».
+                </p>
+              ) : null}
+
               <div className="space-y-2">
                 <Label htmlFor="client">Client (optionnel)</Label>
                 <Input
@@ -395,26 +566,65 @@ function CashierPage() {
                   onChange={(e) => setCustomer(e.target.value)}
                 />
               </div>
+
               <div className="space-y-2">
-                <Label htmlFor="paid">Montant reçu</Label>
-                <Input
-                  id="paid"
-                  type="number"
-                  value={paid}
-                  onChange={(e) => setPaid(e.target.value)}
-                />
+                <Label>Paiement reçu</Label>
+                {accounts.length === 0 ? (
+                  <p className="text-xs text-destructive">
+                    Aucun compte de paiement actif. Demandez à l'administrateur d'en créer un
+                    dans « Comptabilité ».
+                  </p>
+                ) : (
+                  accounts.map((a) => (
+                    <div key={a.account_id} className="flex items-center gap-2">
+                      <span className="w-24 shrink-0 truncate text-sm text-foreground">
+                        {a.account_name}
+                      </span>
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="0.00"
+                        value={payments[a.account_id] ?? ""}
+                        onChange={(e) =>
+                          setPayments((prev) => ({ ...prev, [a.account_id]: e.target.value }))
+                        }
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={lines.length === 0}
+                        onClick={() => fillRemaining(a.account_id)}
+                      >
+                        Exact
+                      </Button>
+                    </div>
+                  ))
+                )}
               </div>
+
               <div className="flex justify-between text-sm">
-                <span className="text-muted-foreground">Monnaie à rendre</span>
-                <span className="font-medium text-foreground">
-                  {formatMoney(change > 0 ? change : 0)}
-                </span>
+                <span className="text-muted-foreground">Total reçu</span>
+                <span className="font-medium text-foreground">{formatMoney(receivedTotal)}</span>
               </div>
+              {lines.length > 0 && remaining > 0.001 ? (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Reste à payer</span>
+                  <span className="font-semibold text-destructive">{formatMoney(remaining)}</span>
+                </div>
+              ) : (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Monnaie à rendre</span>
+                  <span className="font-medium text-foreground">{formatMoney(change)}</span>
+                </div>
+              )}
+              {changeError ? <p className="text-xs text-destructive">{changeError}</p> : null}
             </div>
 
             <Button
               className="w-full"
-              disabled={lines.length === 0 || checkout.isPending}
+              disabled={!canCheckout || checkout.isPending}
               onClick={() => checkout.mutate()}
             >
               Encaisser
@@ -434,11 +644,17 @@ function CashierPage() {
               <span>{formatMoney(Number(session?.opening_amount ?? 0))}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Ventes encaissées</span>
-              <span>{formatMoney(sessionSales?.total ?? 0)}</span>
+              <span className="text-muted-foreground">Ventes encaissées en espèces</span>
+              <span>{formatMoney(cashSales)}</span>
             </div>
+            {otherSales > 0 ? (
+              <div className="flex justify-between text-xs text-muted-foreground">
+                <span>Ventes payées par d'autres modes (hors tiroir-caisse)</span>
+                <span>{formatMoney(otherSales)}</span>
+              </div>
+            ) : null}
             <div className="flex justify-between font-semibold">
-              <span>Attendu en caisse</span>
+              <span>Espèces attendues en caisse</span>
               <span>{formatMoney(expectedCash)}</span>
             </div>
             <div className="space-y-2">
@@ -481,66 +697,7 @@ function CashierPage() {
           <DialogHeader>
             <DialogTitle className="no-print">Fiche de vente</DialogTitle>
           </DialogHeader>
-          {receipt ? (
-            <div
-              id="ticket"
-              className="print-area mx-auto w-[58mm] max-w-full font-mono text-[11px] leading-tight"
-            >
-              <div className="text-center">
-                {business?.logo ? (
-                  <img
-                    src={business.logo}
-                    alt={`Logo de ${business.profile?.name || "l'entreprise"}`}
-                    className="mx-auto mb-1 max-h-12 object-contain"
-                  />
-                ) : null}
-                <p className="text-sm font-bold uppercase">
-                  {business?.profile?.name?.trim() || "MiniPOS"}
-                </p>
-                {business?.profile?.address ? (
-                  <p className="text-[10px]">{business.profile.address}</p>
-                ) : null}
-                {business?.profile?.phone ? (
-                  <p className="text-[10px]">Tél : {business.profile.phone}</p>
-                ) : null}
-                <div className="my-1 border-t border-dashed border-border" />
-                <p className="text-[10px]">Ticket #{receipt.ticket_no}</p>
-                <p className="text-[10px]">{formatDate(receipt.created_at)}</p>
-                {receipt.customer ? (
-                  <p className="text-[10px]">Client : {receipt.customer}</p>
-                ) : null}
-                {receipt.cashier ? (
-                  <p className="text-[10px]">Caissier : {receipt.cashier}</p>
-                ) : null}
-              </div>
-
-              <div className="my-2 border-t border-dashed border-border" />
-
-              {receipt.lines.map((l, i) => (
-                <div key={i} className="flex justify-between gap-1">
-                  <span className="min-w-0 break-words">
-                    {l.qty} × {l.name}
-                  </span>
-                  <span className="shrink-0">{formatMoney(l.qty * l.unit_price)}</span>
-                </div>
-              ))}
-              <div className="my-2 border-t border-dashed border-border" />
-              <div className="flex justify-between font-bold">
-                <span>TOTAL</span>
-                <span>{formatMoney(receipt.total)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Reçu</span>
-                <span>{formatMoney(receipt.paid)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Monnaie</span>
-                <span>{formatMoney(receipt.change_due)}</span>
-              </div>
-              <p className="mt-3 text-center text-[10px]">Merci de votre achat !</p>
-
-            </div>
-          ) : null}
+          {receipt ? <Ticket data={receipt} /> : null}
           <DialogFooter className="no-print">
             <Button variant="outline" onClick={() => setReceipt(null)}>
               Fermer
