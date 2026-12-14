@@ -64,7 +64,7 @@ export const listOrgAccounts = createServerFn({ method: "GET" })
 
 export const setOrgActive = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) =>
+  .validator((data: unknown) =>
     z.object({ ownerId: z.string().uuid(), active: z.boolean() }).parse(data),
   )
   .handler(async ({ context, data }) => {
@@ -84,7 +84,7 @@ export const setOrgActive = createServerFn({ method: "POST" })
 
 export const createOrgAccount = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) =>
+  .validator((data: unknown) =>
     z
       .object({
         email: z.string().trim().email().max(255),
