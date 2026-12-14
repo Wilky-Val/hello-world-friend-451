@@ -49,7 +49,7 @@ export const listTeam = createServerFn({ method: "GET" })
 
 export const createTeamMember = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) =>
+  .validator((data: unknown) =>
     z
       .object({
         email: z.string().email(),
@@ -88,7 +88,7 @@ export const createTeamMember = createServerFn({ method: "POST" })
 
 export const deleteTeamMember = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) => z.object({ userId: z.string().uuid() }).parse(data))
+  .validator((data: unknown) => z.object({ userId: z.string().uuid() }).parse(data))
   .handler(async ({ context, data }) => {
     const ownerId = await assertAdmin(context.supabase, context.userId);
     if (data.userId === context.userId) throw new Error("Impossible de supprimer votre propre compte");
@@ -110,7 +110,7 @@ export const deleteTeamMember = createServerFn({ method: "POST" })
 
 export const updateTeamMemberRole = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) =>
+  .validator((data: unknown) =>
     z.object({ userId: z.string().uuid(), role: roleSchema }).parse(data),
   )
   .handler(async ({ context, data }) => {
